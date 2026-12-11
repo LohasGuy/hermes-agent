@@ -3514,6 +3514,7 @@
     "settings.config.attachmentSizeTitle",
     "settings.config.attachmentSizeUnit",
     "settings.config.autosaveFailed",
+    "settings.config.builtinEngine",
     "settings.config.builtinOnly",
     "settings.config.commaSeparated",
     "settings.config.desktopReadAloudDesc",
