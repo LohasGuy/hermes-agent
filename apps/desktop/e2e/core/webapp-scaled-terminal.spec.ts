@@ -111,7 +111,8 @@ async function readTerminalGeometry(page: Page) {
   })
 }
 
-/** Rendered height of the rail's host badge (the tab whose gateway is gone). */
+/** Rendered height of the rail's host marker (the tab whose gateway is gone): the icon rail's
+ *  corner badge, or the machine name in the portal shell's tab pill. */
 async function readHostBadgeHeight(page: Page) {
   return page.evaluate(
     () => document.querySelector<HTMLElement>('[data-terminal-host="removed"]')!.getBoundingClientRect().height
@@ -202,11 +203,11 @@ test('terminal overlay, WebGL viewport, and pointer selection stay aligned acros
     expect(cellHeights.get(125)!).toBeLessThan(cellHeights.get(150)!)
     expect(cellHeights.get(150)!).toBeLessThan(cellHeights.get(200)!)
 
-    // Only the emulator host counter-zooms: the rail's host badge scales with its tab.
+    // Only the emulator host counter-zooms: the rail's host marker scales with its tab.
     expect(badgeHeights.get(100)!).toBeGreaterThan(0)
 
     for (const [percent, height] of badgeHeights) {
-      expect(height / badgeHeights.get(100)!, `host badge scale at ${percent}%`).toBeCloseTo(percent / 100, 1)
+      expect(height / badgeHeights.get(100)!, `host marker scale at ${percent}%`).toBeCloseTo(percent / 100, 1)
     }
 
     // Also verify the sibling read-only AgentTerminalInstance at 125% UI scale.
