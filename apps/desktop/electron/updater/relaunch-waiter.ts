@@ -20,6 +20,11 @@ export function relaunchWaiterScript(resourcesPath: string): string {
 }
 
 export const RELAUNCH_WAITER_READY_FILENAME = 'ready.txt'
+
+/** Shared by the app (via hermes_cli.windows_package_update_gateways) and the waiter it starts. */
+export function packageGatewayPauseRecord(): string {
+  return path.join(os.tmpdir(), 'hermes-package-update-gateways.json')
+}
 export const DEFAULT_RELAUNCH_WAITER_TIMEOUT_SECONDS = 900
 export const DEFAULT_RELAUNCH_WAITER_HANDSHAKE_MS = 10_000
 
@@ -46,6 +51,8 @@ export interface RelaunchWaiterOptions {
   stagedPackageFullName?: string
   /** Downloaded .appinstaller descriptor to open if staged registration fails. */
   fallbackInstallerFile?: string
+  /** Where the quitting app records the gateways it paused (`packageGatewayPauseRecord`). */
+  gatewayPauseRecord?: string
 }
 
 export interface WaiterStaging {
@@ -142,6 +149,10 @@ export function buildRelaunchWaiterArgs(options: RelaunchWaiterOptions, readyFil
 
   if (options.fallbackInstallerFile) {
     args.push('-FallbackInstallerFile', options.fallbackInstallerFile)
+  }
+
+  if (options.gatewayPauseRecord) {
+    args.push('-GatewayPauseRecord', options.gatewayPauseRecord)
   }
 
   return args
@@ -382,7 +393,8 @@ export function startUpdateRelaunchWaiter(
       scriptPath: relaunchWaiterScript(resourcesPath),
       timeoutSeconds,
       stagedPackageFullName: extra?.stagedPackageFullName,
-      fallbackInstallerFile: extra?.fallbackInstallerFile
+      fallbackInstallerFile: extra?.fallbackInstallerFile,
+      gatewayPauseRecord: packageGatewayPauseRecord()
     },
     { log }
   )
