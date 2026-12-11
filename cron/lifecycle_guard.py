@@ -1500,6 +1500,8 @@ def _contains_unsafe_gateway_action(
         if unsafe:
             if candidate_executed:
                 return _refuse_unreadable(budget, script_path, reason or f"`{script_path}` could not be read")
+            # A mention that was not scanned stays unvisited, so a later executed reference reads it.
+            visited.discard(resolved)
             continue
         if script_text is None and read_remote_script is not None:
             # Local path missing; the remote backend's output crosses the same trust boundary as a
@@ -1507,6 +1509,7 @@ def _contains_unsafe_gateway_action(
             if not budget.charge_remote_read():
                 if candidate_executed:
                     return _budget_exhausted(budget, "remote reads", depth)
+                visited.discard(resolved)
                 break
             script_text, unsafe = _sanitize_remote_script_text(
                 read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
@@ -1518,6 +1521,7 @@ def _contains_unsafe_gateway_action(
                         f"`{script_path}` read from the backend exceeds the scan cap "
                         f"({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining walk budget",
                     )
+                visited.discard(resolved)
                 continue
         if not script_text:
             continue

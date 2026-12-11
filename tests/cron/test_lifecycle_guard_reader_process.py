@@ -169,6 +169,43 @@ def test_a_stalled_mention_does_not_refuse_a_script_run_after_it(tmp_path, monke
     assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (False, None)
 
 
+@pytest.mark.platforms("posix")
+def test_a_mention_skipped_after_a_timeout_is_still_read_when_executed(tmp_path, monkeypatch):
+    """A path first seen as a mention that was not scanned is read when a later script runs it."""
+    slow = tmp_path / "slow.sh"
+    slow.write_text("echo slow\n", encoding="utf-8")
+    lifecycle = _lifecycle_script(tmp_path)
+    notes = tmp_path / "notes.sh"
+    notes.write_text(f"cat <<'EOF'\nbash {slow}\nbash {lifecycle}\nEOF\n", encoding="utf-8")
+    runner = tmp_path / "runner.sh"
+    runner.write_text(f"bash {lifecycle}\n", encoding="utf-8")
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import time; time.sleep(30)", encoding="utf-8")
+    real_argv = lifecycle_guard._reader_argv
+    monkeypatch.setattr(lifecycle_guard, "_reader_argv", lambda path, limit: (
+        [sys.executable, str(stuck)] if path == slow else real_argv(path, limit)))
+    monkeypatch.setattr(lifecycle_guard, "_WORKER_TIMEOUT_S", 0.5)
+
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {runner}", cwd=str(tmp_path)) == (True, None)
+
+
+def test_an_unscanned_remote_mention_is_still_read_when_executed(tmp_path):
+    """The same rule for a path only the backend has: an oversized mention is refused again when run."""
+    remote_script = tmp_path / "remote" / "lifecycle.sh"  # not on local disk
+    notes = tmp_path / "notes.sh"
+    notes.write_text(f"cat <<'EOF'\nbash {remote_script}\nEOF\n", encoding="utf-8")
+    runner = tmp_path / "runner.sh"
+    runner.write_text(f"bash {remote_script}\n", encoding="utf-8")
+    big = _LIFECYCLE_LINE + "x" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 10)
+
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(
+        f"bash {notes}; bash {runner}", cwd=str(tmp_path),
+        read_remote_script=lambda p: big if p == str(remote_script) else None)
+
+    assert unsafe is True
+    assert refusal and "exceeds the scan cap" in refusal
+
+
 def test_a_binary_is_read_once_per_version(tmp_path, monkeypatch):
     """A file the reader skipped is not handed to another reader until it changes."""
     binary = tmp_path / "tool"
