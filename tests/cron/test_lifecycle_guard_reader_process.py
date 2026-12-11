@@ -42,6 +42,7 @@ def _lifecycle_script(tmp_path):
     pytest.param('raise RuntimeError("reader crashed")', id="crashes"),
     pytest.param("import sys; sys.stdout.write('garbage')", id="unknown-tag"),
     pytest.param("import sys; sys.stdout.write('Ujunk')", id="unknown-reason"),
+    pytest.param("import sys; sys.stdout.write('Techo safe\\n'); sys.exit(1)", id="cut-off-text"),
 ])
 def test_a_reader_without_a_valid_result_fails_closed(tmp_path, monkeypatch, source):
     """The exit status is never the verdict: empty or malformed output refuses an executed script."""
@@ -146,6 +147,26 @@ def test_after_one_read_times_out_the_walk_reads_nothing_more(tmp_path, monkeypa
 
     assert time.monotonic() - started < 4
     assert len(spawned) == 1
+
+
+@pytest.mark.platforms("posix")
+def test_a_stalled_mention_does_not_refuse_a_script_run_after_it(tmp_path, monkeypatch):
+    """Only an executed script's timeout ends the walk's reads; a mention's ends further mentions."""
+    slow = tmp_path / "slow.txt"
+    slow.write_text("hello\n", encoding="utf-8")
+    ok = tmp_path / "ok.sh"
+    ok.write_text("echo ok\n", encoding="utf-8")
+    wrap = tmp_path / "wrap.sh"
+    wrap.write_text(f"python3 - <<'PY'\nprint(open('{slow}').read())\nPY\n", encoding="utf-8")
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import time; time.sleep(30)", encoding="utf-8")
+    real_argv = lifecycle_guard._reader_argv
+    monkeypatch.setattr(lifecycle_guard, "_reader_argv", lambda path, limit: (
+        [sys.executable, str(stuck)] if path == slow else real_argv(path, limit)))
+    monkeypatch.setattr(lifecycle_guard, "_WORKER_TIMEOUT_S", 0.5)
+    command = f"bash {wrap}; bash {ok}"
+
+    assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (False, None)
 
 
 def test_a_binary_is_read_once_per_version(tmp_path, monkeypatch):

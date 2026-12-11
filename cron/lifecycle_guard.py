@@ -15,9 +15,7 @@ import re
 import shlex
 import signal
 import stat
-import subprocess
 import sys
-import time
 from itertools import pairwise
 from pathlib import Path
 from typing import Callable, Iterator, Optional
@@ -304,8 +302,8 @@ _PIPE_TO_INTERPRETER = re.compile(
     r"\|\s*&?\s*(?:sudo\s+)?(?:sh|bash|dash|ksh|zsh|xargs|eval|source)\b"
 )
 
-# How long one referenced-script read may take before the guard refuses the command (fails closed).
-# After one read times out, the walk reads nothing more, so stalled reads cannot add up.
+# How long one referenced-script read may take. An executed script that times out refuses the command,
+# and the walk reads nothing more; a mention that times out only ends the reading of later mentions.
 _WORKER_TIMEOUT_S = 5.0
 
 _ReadRemoteScriptFn = Callable[[str], Optional[str]]
@@ -497,9 +495,10 @@ class _LifecycleScanBudget:
 
     __slots__ = (
         "bytes_remaining",
+        "executed_read_timed_out",
         "lines_remaining",
+        "mention_read_timed_out",
         "paths_remaining",
-        "read_timed_out",
         "refusal",
         "remote_reads_remaining",
         "scanned_bodies",
@@ -511,8 +510,10 @@ class _LifecycleScanBudget:
         self.lines_remaining = _MAX_LIFECYCLE_SCAN_LINES
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
-        # Set by the first read that times out; the walk reads nothing after it.
-        self.read_timed_out = False
+        # The executed script whose read timed out (nothing more is read), and whether a mention's
+        # read timed out (no further mention is read), so stalled reads cannot add up.
+        self.executed_read_timed_out: Optional[Path] = None
+        self.mention_read_timed_out = False
         self.refusal: Optional[str] = None
         self.scanned_bodies: set[str] = set()
 
@@ -1281,10 +1282,11 @@ def _read_referenced_script(
 
 def _read_referenced_script_checked(
     path: Path, *, max_bytes: Optional[int] = None, budget: Optional[_LifecycleScanBudget] = None,
+    executed: bool = True,
 ) -> tuple[Optional[str], bool, Optional[str]]:
     """``(text, unsafe, reason)``. Cloud paths and live SQLite paths are refused without being
     opened; missing paths and directories are nothing to scan; anything else is read by a reader
-    process under the walk's deadline. *reason* names why an unsafe read was refused."""
+    process under a per-read time limit. *reason* names why an unsafe read was refused."""
     from hermes_cli.sqlite_safe_read import has_live_connection
 
     try:
@@ -1309,7 +1311,8 @@ def _read_referenced_script_checked(
         metadata.st_ctime_ns)
     if key is not None and _SKIP_CACHE.get(key):
         return None, False, None
-    text, unsafe, reason, binary = _read_referenced_script_isolated(path, max_bytes=max_bytes, budget=budget)
+    text, unsafe, reason, binary = _read_referenced_script_isolated(
+        path, max_bytes=max_bytes, budget=budget, executed=executed)
     if key is not None and binary:
         if len(_SKIP_CACHE) >= _SKIP_CACHE_MAX:
             _SKIP_CACHE.clear()
@@ -1319,6 +1322,7 @@ def _read_referenced_script_checked(
 
 def _read_referenced_script_isolated(
     path: Path, *, max_bytes: Optional[int] = None, budget: Optional[_LifecycleScanBudget] = None,
+    executed: bool = True,
 ) -> tuple[Optional[str], bool, Optional[str], bool]:
     """Read *path* in a reader process (``cron/script_reader.py``). A point-in-time registry check
     is not enough for an in-process open/read/close: a connection opened during the read would lose
@@ -1328,7 +1332,10 @@ def _read_referenced_script_isolated(
     from hermes_cli._subprocess_compat import bounded_probe_run
 
     timed_out = f"`{path}` could not be read within the {_WORKER_TIMEOUT_S:g} s scan time limit"
-    if budget is not None and budget.read_timed_out:
+    if budget is not None and budget.executed_read_timed_out is not None:
+        return None, True, (f"`{path}` was not read: reading `{budget.executed_read_timed_out}` already ran "
+                            f"out the {_WORKER_TIMEOUT_S:g} s scan time limit"), False
+    if budget is not None and not executed and budget.mention_read_timed_out:
         return None, True, timed_out, False
     try:
         result = bounded_probe_run(
@@ -1340,11 +1347,15 @@ def _read_referenced_script_isolated(
         logger.warning("lifecycle guard could not start its script reader", exc_info=True)
         return None, True, f"`{path}` could not be checked: the guard's reader process failed to start", False
     if result is None:
-        if budget is not None:
-            budget.read_timed_out = True
+        if budget is not None and executed:
+            budget.executed_read_timed_out = path
+        elif budget is not None:
+            budget.mention_read_timed_out = True
         return None, True, timed_out, False
     output = result.stdout or b""
-    tag, payload = output[:1], output[1:]
+    if not output.endswith(script_reader.END):
+        return None, True, f"`{path}` could not be checked: the guard's reader process failed", False
+    tag, payload = output[:1], output[1:-1]
     if tag == script_reader.TEXT:
         return payload.decode("utf-8", errors="replace"), False, None, False
     if tag in (script_reader.SKIP, script_reader.BINARY) and not payload:
@@ -1485,7 +1496,7 @@ def _contains_unsafe_gateway_action(
         # Never read more than the walk can still afford to tokenize; a file larger than the
         # remainder fails closed exactly like an oversized one.
         script_text, unsafe, reason = _read_referenced_script_checked(
-            script_path, max_bytes=budget.bytes_remaining, budget=budget)
+            script_path, max_bytes=budget.bytes_remaining, budget=budget, executed=candidate_executed)
         if unsafe:
             if candidate_executed:
                 return _refuse_unreadable(budget, script_path, reason or f"`{script_path}` could not be read")

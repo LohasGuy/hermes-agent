@@ -14,14 +14,16 @@ Output is one tag byte, then a payload:
 - ``U`` + a reason code: refuse. ``size`` is over the byte limit, ``special`` is a device, FIFO or
   socket, ``cloud`` is a FileProvider path.
 
-Anything else, including empty output, means the read failed and the guard fails closed.
+Every result ends with ``END`` (a NUL byte, which never occurs in a result: NULs are stripped from
+script text). Anything else, including empty or cut-off output, means the read failed and the guard
+fails closed.
 """
 
 import os
 import stat
 import sys
 
-TEXT, SKIP, BINARY, UNSAFE = b"T", b"S", b"B", b"U"
+TEXT, SKIP, BINARY, UNSAFE, END = b"T", b"S", b"B", b"U", b"\0"
 REASON_SIZE, REASON_SPECIAL, REASON_CLOUD = b"size", b"special", b"cloud"
 
 # Bytes sniffed before reading a file in full.
@@ -110,4 +112,4 @@ def read_script(path: str, byte_limit: int) -> bytes:
 
 
 if __name__ == "__main__":
-    sys.stdout.buffer.write(read_script(sys.argv[1], int(sys.argv[2])))
+    sys.stdout.buffer.write(read_script(sys.argv[1], int(sys.argv[2])) + END)
