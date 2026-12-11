@@ -302,8 +302,9 @@ _PIPE_TO_INTERPRETER = re.compile(
     r"\|\s*&?\s*(?:sudo\s+)?(?:sh|bash|dash|ksh|zsh|xargs|eval|source)\b"
 )
 
-# How long one referenced-script read may take. An executed script that times out refuses the command,
-# and the walk reads nothing more; a mention that times out only ends the reading of later mentions.
+# How long one referenced-script read may take. An executed script that times out refuses the command;
+# the walk tolerates one mention that times out, and a second timeout refuses the command, so a walk
+# spends at most two time limits on stalled reads.
 _WORKER_TIMEOUT_S = 5.0
 
 _ReadRemoteScriptFn = Callable[[str], Optional[str]]
@@ -495,10 +496,9 @@ class _LifecycleScanBudget:
 
     __slots__ = (
         "bytes_remaining",
-        "executed_read_timed_out",
         "lines_remaining",
-        "mention_read_timed_out",
         "paths_remaining",
+        "read_timeouts",
         "refusal",
         "remote_reads_remaining",
         "scanned_bodies",
@@ -510,10 +510,8 @@ class _LifecycleScanBudget:
         self.lines_remaining = _MAX_LIFECYCLE_SCAN_LINES
         self.paths_remaining = _MAX_LIFECYCLE_SCAN_PATHS
         self.remote_reads_remaining = _MAX_LIFECYCLE_SCAN_REMOTE_READS
-        # The executed script whose read timed out (nothing more is read), and whether a mention's
-        # read timed out (no further mention is read), so stalled reads cannot add up.
-        self.executed_read_timed_out: Optional[Path] = None
-        self.mention_read_timed_out = False
+        # Reads that ran out their time limit in this walk (see _WORKER_TIMEOUT_S).
+        self.read_timeouts = 0
         self.refusal: Optional[str] = None
         self.scanned_bodies: set[str] = set()
 
@@ -1282,7 +1280,6 @@ def _read_referenced_script(
 
 def _read_referenced_script_checked(
     path: Path, *, max_bytes: Optional[int] = None, budget: Optional[_LifecycleScanBudget] = None,
-    executed: bool = True,
 ) -> tuple[Optional[str], bool, Optional[str]]:
     """``(text, unsafe, reason)``. Cloud paths and live SQLite paths are refused without being
     opened; missing paths and directories are nothing to scan; anything else is read by a reader
@@ -1311,8 +1308,7 @@ def _read_referenced_script_checked(
         metadata.st_ctime_ns)
     if key is not None and _SKIP_CACHE.get(key):
         return None, False, None
-    text, unsafe, reason, binary = _read_referenced_script_isolated(
-        path, max_bytes=max_bytes, budget=budget, executed=executed)
+    text, unsafe, reason, binary = _read_referenced_script_isolated(path, max_bytes=max_bytes, budget=budget)
     if key is not None and binary:
         if len(_SKIP_CACHE) >= _SKIP_CACHE_MAX:
             _SKIP_CACHE.clear()
@@ -1322,7 +1318,6 @@ def _read_referenced_script_checked(
 
 def _read_referenced_script_isolated(
     path: Path, *, max_bytes: Optional[int] = None, budget: Optional[_LifecycleScanBudget] = None,
-    executed: bool = True,
 ) -> tuple[Optional[str], bool, Optional[str], bool]:
     """Read *path* in a reader process (``cron/script_reader.py``). A point-in-time registry check
     is not enough for an in-process open/read/close: a connection opened during the read would lose
@@ -1332,11 +1327,6 @@ def _read_referenced_script_isolated(
     from hermes_cli._subprocess_compat import bounded_probe_run
 
     timed_out = f"`{path}` could not be read within the {_WORKER_TIMEOUT_S:g} s scan time limit"
-    if budget is not None and budget.executed_read_timed_out is not None:
-        return None, True, (f"`{path}` was not read: reading `{budget.executed_read_timed_out}` already ran "
-                            f"out the {_WORKER_TIMEOUT_S:g} s scan time limit"), False
-    if budget is not None and not executed and budget.mention_read_timed_out:
-        return None, True, timed_out, False
     try:
         result = bounded_probe_run(
             _reader_argv(path, _capped_read_limit(max_bytes)), timeout=_WORKER_TIMEOUT_S, text=False,
@@ -1347,10 +1337,8 @@ def _read_referenced_script_isolated(
         logger.warning("lifecycle guard could not start its script reader", exc_info=True)
         return None, True, f"`{path}` could not be checked: the guard's reader process failed to start", False
     if result is None:
-        if budget is not None and executed:
-            budget.executed_read_timed_out = path
-        elif budget is not None:
-            budget.mention_read_timed_out = True
+        if budget is not None:
+            budget.read_timeouts += 1
         return None, True, timed_out, False
     output = result.stdout or b""
     if not output.endswith(script_reader.END):
@@ -1402,6 +1390,23 @@ def _read_script_for_scanning(script_path: str) -> tuple[str, Optional[str]]:
 
 
 # --- recursive walk ---------------------------------------------------------------------------
+
+def _unsafe_read_refuses(
+    budget: _LifecycleScanBudget, timeouts_before: int, executed: bool, visited: set[Path], path: Path,
+) -> bool:
+    """Whether an unsafe read refuses the command. An executed script always does; a mention is
+    skipped, except that only one stalled mention is tolerated: a second timeout refuses rather
+    than spend another limit. The tolerated one is left unvisited, so a script that later runs the
+    stalled path reads it again and refuses."""
+    if executed:
+        return True
+    timed_out = budget.read_timeouts > timeouts_before
+    if timed_out and budget.read_timeouts > 1:
+        return True
+    if timed_out:
+        visited.discard(path)
+    return False
+
 
 def _scan_written_bodies(
     bodies: list[str], recurse: Callable[..., bool], cwd: Optional[str], executed: bool,
@@ -1480,10 +1485,7 @@ def _contains_unsafe_gateway_action(
         if _on_cloud_path(script_path):
             if candidate_executed:
                 return _refuse_unreadable(
-                    budget, script_path,
-                    f"`{script_path}` lives on a cloud-synced path (iCloud Drive / "
-                    "~/Library/CloudStorage) that the guard refuses to open",
-                )
+                    budget, script_path, f"`{script_path}` {_READER_REASONS[script_reader.REASON_CLOUD]}")
             continue
         resolved = _resolve_lenient(script_path)
         if resolved in visited:
@@ -1495,13 +1497,12 @@ def _contains_unsafe_gateway_action(
         visited.add(resolved)
         # Never read more than the walk can still afford to tokenize; a file larger than the
         # remainder fails closed exactly like an oversized one.
+        timeouts_before = budget.read_timeouts
         script_text, unsafe, reason = _read_referenced_script_checked(
-            script_path, max_bytes=budget.bytes_remaining, budget=budget, executed=candidate_executed)
+            script_path, max_bytes=budget.bytes_remaining, budget=budget)
         if unsafe:
-            if candidate_executed:
+            if _unsafe_read_refuses(budget, timeouts_before, candidate_executed, visited, resolved):
                 return _refuse_unreadable(budget, script_path, reason or f"`{script_path}` could not be read")
-            # A mention that was not scanned stays unvisited, so a later executed reference reads it.
-            visited.discard(resolved)
             continue
         if script_text is None and read_remote_script is not None:
             # Local path missing; the remote backend's output crosses the same trust boundary as a
@@ -1509,7 +1510,6 @@ def _contains_unsafe_gateway_action(
             if not budget.charge_remote_read():
                 if candidate_executed:
                     return _budget_exhausted(budget, "remote reads", depth)
-                visited.discard(resolved)
                 break
             script_text, unsafe = _sanitize_remote_script_text(
                 read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
@@ -1521,7 +1521,6 @@ def _contains_unsafe_gateway_action(
                         f"`{script_path}` read from the backend exceeds the scan cap "
                         f"({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining walk budget",
                     )
-                visited.discard(resolved)
                 continue
         if not script_text:
             continue

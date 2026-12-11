@@ -123,8 +123,8 @@ def test_a_child_read_that_never_returns_fails_closed_within_its_limit(tmp_path,
 
 
 @pytest.mark.platforms("posix")
-def test_after_one_read_times_out_the_walk_reads_nothing_more(tmp_path, monkeypatch):
-    """Stalled mentions cannot add up: the first timeout ends the walk's reads."""
+def test_a_second_stalled_read_refuses_the_command(tmp_path, monkeypatch):
+    """Stalled mentions cannot add up: one is tolerated, and the second refuses the command."""
     spawned = []
     child = tmp_path / "child.py"
     child.write_text("import time; time.sleep(30)", encoding="utf-8")
@@ -143,15 +143,17 @@ def test_after_one_read_times_out_the_walk_reads_nothing_more(tmp_path, monkeypa
     command = "python3 - <<'PY'\n" + "\n".join(mentions) + "\nPY"
 
     started = time.monotonic()
-    lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path))
 
     assert time.monotonic() - started < 4
-    assert len(spawned) == 1
+    assert len(spawned) == 2
+    assert unsafe is True
+    assert refusal == f"`{tmp_path / 'notes1.txt'}` could not be read within the 0.5 s scan time limit"
 
 
 @pytest.mark.platforms("posix")
 def test_a_stalled_mention_does_not_refuse_a_script_run_after_it(tmp_path, monkeypatch):
-    """Only an executed script's timeout ends the walk's reads; a mention's ends further mentions."""
+    """A stalled mention does not refuse a script the command runs after it."""
     slow = tmp_path / "slow.txt"
     slow.write_text("hello\n", encoding="utf-8")
     ok = tmp_path / "ok.sh"
@@ -170,15 +172,33 @@ def test_a_stalled_mention_does_not_refuse_a_script_run_after_it(tmp_path, monke
 
 
 @pytest.mark.platforms("posix")
-def test_a_mention_skipped_after_a_timeout_is_still_read_when_executed(tmp_path, monkeypatch):
-    """A path first seen as a mention that was not scanned is read when a later script runs it."""
+def test_the_mention_after_a_stalled_one_is_still_read(tmp_path, monkeypatch):
+    """After the tolerated stalled mention, the next mention in the same body is still read."""
     slow = tmp_path / "slow.sh"
     slow.write_text("echo slow\n", encoding="utf-8")
     lifecycle = _lifecycle_script(tmp_path)
     notes = tmp_path / "notes.sh"
     notes.write_text(f"cat <<'EOF'\nbash {slow}\nbash {lifecycle}\nEOF\n", encoding="utf-8")
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import time; time.sleep(30)", encoding="utf-8")
+    real_argv = lifecycle_guard._reader_argv
+    monkeypatch.setattr(lifecycle_guard, "_reader_argv", lambda path, limit: (
+        [sys.executable, str(stuck)] if path == slow else real_argv(path, limit)))
+    monkeypatch.setattr(lifecycle_guard, "_WORKER_TIMEOUT_S", 0.5)
+
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}", cwd=str(tmp_path)) == (True, None)
+
+
+@pytest.mark.platforms("posix")
+def test_an_interpreter_run_script_is_read_after_a_stalled_mention(tmp_path, monkeypatch):
+    """A tolerated stalled mention does not stop later mentions that an interpreter runs."""
+    slow = tmp_path / "slow.txt"
+    slow.write_text("hello\n", encoding="utf-8")
+    lifecycle = _lifecycle_script(tmp_path)
+    notes = tmp_path / "notes.sh"
+    notes.write_text(f"python3 - <<'PY'\nprint(open('{slow}').read())\nPY\n", encoding="utf-8")
     runner = tmp_path / "runner.sh"
-    runner.write_text(f"bash {lifecycle}\n", encoding="utf-8")
+    runner.write_text(f"python3 - <<'PY'\nimport os\nos.system('{lifecycle}')\nPY\n", encoding="utf-8")
     stuck = tmp_path / "stuck.py"
     stuck.write_text("import time; time.sleep(30)", encoding="utf-8")
     real_argv = lifecycle_guard._reader_argv
@@ -189,21 +209,50 @@ def test_a_mention_skipped_after_a_timeout_is_still_read_when_executed(tmp_path,
     assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {runner}", cwd=str(tmp_path)) == (True, None)
 
 
-def test_an_unscanned_remote_mention_is_still_read_when_executed(tmp_path):
-    """The same rule for a path only the backend has: an oversized mention is refused again when run."""
-    remote_script = tmp_path / "remote" / "lifecycle.sh"  # not on local disk
+@pytest.mark.platforms("posix")
+def test_running_a_path_whose_mention_stalled_refuses_the_command(tmp_path, monkeypatch):
+    """The tolerated stalled mention does not let a later run of the same file go unread."""
+    stalled = _lifecycle_script(tmp_path)
     notes = tmp_path / "notes.sh"
-    notes.write_text(f"cat <<'EOF'\nbash {remote_script}\nEOF\n", encoding="utf-8")
-    runner = tmp_path / "runner.sh"
-    runner.write_text(f"bash {remote_script}\n", encoding="utf-8")
-    big = _LIFECYCLE_LINE + "x" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 10)
+    notes.write_text(f"python3 - <<'PY'\nimport os\nos.system('{stalled}')\nPY\n", encoding="utf-8")
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import time; time.sleep(30)", encoding="utf-8")
+    real_argv = lifecycle_guard._reader_argv
+    monkeypatch.setattr(lifecycle_guard, "_reader_argv", lambda path, limit: (
+        [sys.executable, str(stuck)] if path == stalled else real_argv(path, limit)))
+    monkeypatch.setattr(lifecycle_guard, "_WORKER_TIMEOUT_S", 0.5)
 
-    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(
-        f"bash {notes}; bash {runner}", cwd=str(tmp_path),
-        read_remote_script=lambda p: big if p == str(remote_script) else None)
+    unsafe, refusal = lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {stalled}", cwd=str(tmp_path))
 
     assert unsafe is True
-    assert refusal and "exceeds the scan cap" in refusal
+    assert refusal == f"`{stalled}` could not be read within the 0.5 s scan time limit"
+
+
+def test_repeated_unscanned_mentions_do_not_use_up_the_path_budget(tmp_path, monkeypatch):
+    """A mention repeated many times is read once, so the paths after it are still read."""
+    big = tmp_path / "big.sh"
+    big.write_bytes(b"x" * (lifecycle_guard._MAX_REFERENCED_SCRIPT_BYTES + 1))
+    lifecycle = _lifecycle_script(tmp_path)
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_PATHS", 6)
+    body = "\n".join([f"bash {big}"] * 8 + [f"bash {lifecycle}"])
+    command = f"python3 -c 'import os,sys; os.system(sys.stdin.read())' <<'EOF'\n{body}\nEOF"
+
+    assert lifecycle_guard.scan_gateway_lifecycle(command, cwd=str(tmp_path)) == (True, None)
+
+
+def _padding(size):
+    line = "# " + "x" * 1000 + "\n"
+    return line * (size // len(line))
+
+
+def test_a_large_script_mentioned_before_it_runs_is_allowed(tmp_path):
+    """A healthy 600 KiB script mentioned before it runs is not refused for its size."""
+    big = tmp_path / "big.sh"
+    big.write_text(_padding(600 * 1024) + "echo ok\n", encoding="utf-8")
+    notes = tmp_path / "notes.sh"
+    notes.write_text(f"python3 - <<'PY'\nprint(open('{big}').read())\nPY\n", encoding="utf-8")
+
+    assert lifecycle_guard.scan_gateway_lifecycle(f"bash {notes}; bash {big}", cwd=str(tmp_path)) == (False, None)
 
 
 def test_a_binary_is_read_once_per_version(tmp_path, monkeypatch):
